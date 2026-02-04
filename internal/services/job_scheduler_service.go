@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,9 @@ type JobSchedulerService struct {
 
 	entries map[string]cron.EntryID // jobID -> cron entry
 	started bool
+
+	theJobs map[string]models.Job
+	path    string
 }
 
 // Options control scheduler behavior.
@@ -90,6 +94,7 @@ func NewJobSchedulerService(runner models.Runner, opt Options) (*JobSchedulerSer
 		log:     opt.Logger,
 		runner:  runner,
 		entries: make(map[string]cron.EntryID),
+		theJobs: make(map[string]models.Job),
 	}, nil
 }
 
@@ -119,6 +124,18 @@ func (s *JobSchedulerService) Stop() context.Context {
 	return ctx
 }
 
+func (s *JobSchedulerService) CommitJobs() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var jobs []models.Job
+	for k := range s.theJobs {
+		jobs = append(jobs, s.theJobs[k])
+	}
+
+	return s.SaveJobsToFile(s.path, jobs)
+}
+
 // AddJob schedules a job. If a job with the same ID exists, it returns an error.
 // You can call Start() before or after AddJob.
 func (s *JobSchedulerService) AddJob(job models.Job) error {
@@ -146,6 +163,7 @@ func (s *JobSchedulerService) AddJob(job models.Job) error {
 	}
 
 	s.entries[job.ID] = entryID
+	s.theJobs[job.ID] = job
 	return nil
 }
 
@@ -169,6 +187,7 @@ func (s *JobSchedulerService) RemoveJob(jobID string) error {
 		return nil
 	}
 	s.cron.Remove(id)
+	delete(s.theJobs, jobID)
 	delete(s.entries, jobID)
 	return nil
 }
@@ -232,6 +251,8 @@ func (s *JobSchedulerService) LoadJobsFromFile(path string) ([]models.Job, error
 	if err != nil {
 		return nil, err
 	}
+
+	s.path = absPath
 
 	data, err := s.readFile(absPath)
 	if err != nil {
@@ -407,4 +428,145 @@ func expandUser(p string) (string, error) {
 		return filepath.Join(home, p[2:]), nil
 	}
 	return p, nil
+}
+
+func (s *JobSchedulerService) SaveJobsToFile(path string, jobs []models.Job) error {
+	absPath, err := s.normalizePath(path)
+	if err != nil {
+		return err
+	}
+
+	// Validate + normalize jobs before writing (stable output)
+	if err := s.validateJobsForSave(jobs); err != nil {
+		return err
+	}
+
+	jf := s.convertJobsToFile(jobs)
+
+	// Pretty JSON, deterministic formatting
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(jf); err != nil {
+		return fmt.Errorf("encode jobs file: %w", err)
+	}
+
+	// Ensure parent dir exists
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(absPath), err)
+	}
+
+	// Atomic write (write temp then rename)
+	if err := atomicWriteFile(absPath, buf.Bytes(), 0o644); err != nil {
+		return err
+	}
+
+	return nil
+}
+func (s *JobSchedulerService) validateJobsForSave(jobs []models.Job) error {
+	seen := make(map[string]struct{}, len(jobs))
+
+	for i, j := range jobs {
+		j.ID = strings.TrimSpace(j.ID)
+		j.Schedule = strings.TrimSpace(j.Schedule)
+		j.ScriptPath = strings.TrimSpace(j.ScriptPath)
+
+		if j.ID == "" {
+			return fmt.Errorf("jobs[%d]: id is required", i)
+		}
+		if _, ok := seen[j.ID]; ok {
+			return fmt.Errorf("duplicate job id: %q", j.ID)
+		}
+		seen[j.ID] = struct{}{}
+
+		if j.Schedule == "" {
+			return fmt.Errorf("jobs[%d] (%s): schedule is required", i, j.ID)
+		}
+		// Optional: if you already have schedule validation in your loader, reuse it here.
+		// e.g. s.validateSchedule(j.Schedule)
+
+		if j.ScriptPath == "" {
+			return fmt.Errorf("jobs[%d] (%s): scriptPath is required", i, j.ID)
+		}
+
+		// Optional: if you want to ensure absolute paths (recommended)
+		if !filepath.IsAbs(j.ScriptPath) {
+			return fmt.Errorf("jobs[%d] (%s): scriptPath must be absolute, got %q", i, j.ID, j.ScriptPath)
+		}
+	}
+
+	return nil
+}
+
+func (s *JobSchedulerService) convertJobsToFile(jobs []models.Job) config.JobsFile {
+	// Make output stable: sort by ID (or Schedule, etc.)
+	cp := make([]models.Job, 0, len(jobs))
+	cp = append(cp, jobs...)
+
+	sort.Slice(cp, func(i, j int) bool { return cp[i].ID < cp[j].ID })
+
+	out := config.JobsFile{
+		Jobs: make([]config.JobEntry, 0, len(cp)),
+	}
+
+	for _, j := range cp {
+		out.Jobs = append(out.Jobs, config.JobEntry{
+			ID:           j.ID,
+			Schedule:     j.Schedule,
+			Script:       j.ScriptPath,
+			Description:  j.Description,
+			Tags:         nilIfEmpty(j.Tags),
+			Args:         nilIfEmpty(j.Args),
+			AllowOverlap: j.AllowOverlap,
+		})
+	}
+
+	return out
+}
+
+func nilIfEmpty[T any](s []T) []T {
+	if len(s) == 0 {
+		return nil
+	}
+	return s
+}
+func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+
+	tmp, err := os.CreateTemp(dir, ".tmp-jobs-*.json")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+
+	// Always cleanup temp on failure
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("write temp file: %w", err)
+	}
+
+	// Ensure data hits disk before rename (best effort; especially useful on *nix)
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+
+	// Rename is atomic on same filesystem
+	if err := os.Rename(tmpName, dst); err != nil {
+		return fmt.Errorf("rename temp -> dst: %w", err)
+	}
+
+	return nil
 }

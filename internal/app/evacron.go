@@ -150,7 +150,7 @@ func (inst *Evacron) loadState() error {
 	// - load jobs config from paths.Config
 	// - start scheduler
 	// - start dispatcher
-	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput)
+	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService)
 
 	jobsFile := inst.getJobsFilePath()
 	if jobsFile == "" {

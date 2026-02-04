@@ -12,6 +12,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/gclkaze/evacron/internal/output"
 	"github.com/gclkaze/evacron/pkg/models"
+	"github.com/gclkaze/evacron/pkg/utils"
 	"github.com/magiconair/properties"
 )
 
@@ -19,12 +20,13 @@ type WSServer struct {
 	httpServer *http.Server
 	props      *properties.Properties
 	logger     output.Printer
+	sched      *JobSchedulerService
 
 	ctx context.Context
 }
 
-func NewWSServer(props *properties.Properties, verbose bool) *WSServer {
-	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose)}
+func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService) *WSServer {
+	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose), sched: sched}
 }
 
 func (s *WSServer) Start(ctx context.Context) error {
@@ -161,14 +163,23 @@ func (s *WSServer) handleMessage(ctx context.Context, conn *websocket.Conn, msg 
 
 	case "ping":
 		return conn.Write(ctx, websocket.MessageText, []byte(`{"type":"pong"}`))
-	case "job":
-		var req struct {
-			JobID string `json:"job_id"`
-		}
+	case "job.add":
+		var req models.Job
 		if err := json.Unmarshal(msg.Data, &req); err != nil {
 			return err
 		}
-		return conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ack","id":"`+msg.ID+`"}`))
+		req.ID = utils.GetRandomString()
+		err := s.sched.AddJob(req)
+		if err != nil {
+			return conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ack","id":"0"}`))
+		}
+		err = s.sched.CommitJobs()
+		if err != nil {
+			return conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ack","id":"0"}`))
+		}
+
+		//here we actuall add it
+		return conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ack","id":"`+req.ID+`"}`))
 	case "subscribe":
 		var req struct {
 			JobID string `json:"job_id"`
