@@ -28,6 +28,7 @@ type Evacron struct {
 	logger       output.Printer
 	schedService *services.JobSchedulerService
 	wsServer     *services.WSServer
+	jobLogger    *services.JobRingLogger
 	appName      string
 	onError      bool
 
@@ -46,6 +47,9 @@ type Evacron struct {
 	wg sync.WaitGroup
 
 	verboseOutput bool
+
+	evaExecutable string
+	evaArgs       string
 }
 
 func NewEvacron(appName string, verbose bool) *Evacron {
@@ -142,16 +146,27 @@ func (inst *Evacron) loadState() error {
 		return err
 	}
 
+	//props *properties.Properties, logPath string
+	inst.jobLogger, err = services.NewJobRingLogger(inst.properties, inst.paths.Logs, inst.logger)
+	if err != nil {
+		return err
+	}
+
+	err = inst.loadRunnerProperties()
+	if err != nil {
+		return err
+	}
+
 	err = inst.setupFolders()
 	if err != nil {
 		return err
 	}
-	// Now continue service init:
-	// - load jobs config from paths.Config
-	// - start scheduler
-	// - start dispatcher
-	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService)
 
+	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService)
+	return inst.loadJobs()
+}
+
+func (inst *Evacron) loadJobs() error {
 	jobsFile := inst.getJobsFilePath()
 	if jobsFile == "" {
 		return fmt.Errorf("couldn't retrieve job file-the job file is empty")
@@ -167,6 +182,20 @@ func (inst *Evacron) loadState() error {
 		return err
 	}
 	return err
+}
+
+func (inst *Evacron) loadRunnerProperties() error {
+	inst.evaExecutable = inst.properties.GetString("eva_executable", "")
+	inst.evaExecutable = strings.TrimSpace(inst.evaExecutable)
+
+	if !utils.FileExists(inst.evaExecutable) {
+		return fmt.Errorf("%s does not exist or is not a file", inst.evaExecutable)
+	}
+
+	inst.evaArgs = inst.properties.GetString("eva_args", "")
+
+	inst.runner.Setup(inst.evaExecutable, strings.Split(inst.evaArgs, " "), inst.jobLogger)
+	return nil
 }
 
 func (inst *Evacron) getJobsFilePath() string {
@@ -217,14 +246,9 @@ func (inst *Evacron) readProperties() error {
 }
 
 func (inst *Evacron) LoadJobs(jobs []models.Job) error {
+	inst.logger.Info(fmt.Sprintf("Loading %d jobs", len(jobs)))
 	for i := range jobs {
 		job := jobs[i]
-		/*		job = models.Job{
-				ID:         "soilcrates",
-				Schedule:   "@every 10s",
-				ScriptPath: "C:\\path\\check.bat",
-			}*/
-
 		err := inst.schedService.AddJob(job)
 		if err != nil {
 			return err
