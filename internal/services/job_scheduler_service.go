@@ -173,6 +173,16 @@ func (s *JobSchedulerService) ReplaceJob(job models.Job) error {
 	return s.AddJob(job)
 }
 
+func (s *JobSchedulerService) JobExists(jobID string) bool {
+	_, ok := s.theJobs[jobID]
+	if !ok {
+		return false
+	}
+
+	_, ok = s.entries[jobID]
+	return ok
+}
+
 // RemoveJob unschedules a job by ID. It is safe to call even if missing.
 func (s *JobSchedulerService) RemoveJob(jobID string) error {
 	if jobID == "" {

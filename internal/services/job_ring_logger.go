@@ -42,7 +42,7 @@ type JobRingLogger struct {
 	logger output.Printer
 }
 
-// NewCircularLogger constructs a JobRingLogger and reads filenames + ring settings from properties.
+// NewJobRingLogger constructs a JobRingLogger and reads filenames + ring settings from properties.
 //
 // Filenames:
 // - cron_circular_error_filename default: "error.log"

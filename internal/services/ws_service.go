@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -22,11 +23,15 @@ type WSServer struct {
 	logger     output.Printer
 	sched      *JobSchedulerService
 
-	ctx context.Context
+	ctx    context.Context
+	runner models.EventListener
+
+	listenMu  sync.Mutex
+	listeners map[*websocket.Conn]map[string]func()
 }
 
-func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService) *WSServer {
-	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose), sched: sched}
+func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService, runner models.EventListener) *WSServer {
+	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose), sched: sched, runner: runner, listeners: make(map[*websocket.Conn]map[string]func())}
 }
 
 func (s *WSServer) Start(ctx context.Context) error {
@@ -180,6 +185,31 @@ func (s *WSServer) handleMessage(ctx context.Context, conn *websocket.Conn, msg 
 
 		//here we actuall add it
 		return conn.Write(ctx, websocket.MessageText, []byte(`{"type":"ack","id":"`+req.ID+`"}`))
+	case "job.exists":
+		var jobID string
+		if err := json.Unmarshal(msg.Data, &jobID); err != nil {
+			return err
+		}
+
+		var theMessage models.WSMessage
+		exists := s.sched.JobExists(jobID)
+		b, err := json.Marshal(exists)
+		theMessage.Type = "job.exists"
+		theMessage.Data = b
+		theMessage.ID = jobID
+		if err != nil {
+			theMessage.Error = err.Error()
+		}
+
+		conv, err := theMessage.ToBytes()
+		if err != nil {
+			s.logger.Error(err)
+		}
+		return conn.Write(ctx, websocket.MessageText, []byte(conv))
+	case "job.unlisten":
+		return s.handleJobUnlisten(ctx, conn, msg)
+	case "job.listen":
+		return s.handleJobListen(ctx, conn, msg)
 	case "subscribe":
 		var req struct {
 			JobID string `json:"job_id"`
@@ -199,6 +229,172 @@ func (s *WSServer) handleMessage(ctx context.Context, conn *websocket.Conn, msg 
 		return conn.Write(ctx, websocket.MessageText,
 			[]byte(`{"type":"error","message":"unknown message type"}`))
 	}
+}
+
+func (s *WSServer) addListener(conn *websocket.Conn, jobID string, unsub func()) {
+	s.listenMu.Lock()
+	defer s.listenMu.Unlock()
+
+	m, ok := s.listeners[conn]
+	if !ok {
+		m = make(map[string]func())
+		s.listeners[conn] = m
+	}
+
+	// If already listening to this job, replace old subscription defensively
+	if old, exists := m[jobID]; exists && old != nil {
+		old()
+	}
+	m[jobID] = unsub
+}
+
+func (s *WSServer) removeListener(conn *websocket.Conn, jobID string) {
+	s.listenMu.Lock()
+	defer s.listenMu.Unlock()
+
+	m, ok := s.listeners[conn]
+	if !ok {
+		return
+	}
+
+	if unsub, exists := m[jobID]; exists {
+		delete(m, jobID)
+		if unsub != nil {
+			unsub()
+		}
+	}
+
+	if len(m) == 0 {
+		delete(s.listeners, conn)
+	}
+}
+
+func (s *WSServer) isListening(conn *websocket.Conn, jobID string) bool {
+	s.listenMu.Lock()
+	defer s.listenMu.Unlock()
+
+	m, ok := s.listeners[conn]
+	if !ok {
+		return false
+	}
+	_, exists := m[jobID]
+	return exists
+}
+
+func (s *WSServer) cleanupConn(conn *websocket.Conn) {
+	s.listenMu.Lock()
+	m := s.listeners[conn]
+	delete(s.listeners, conn)
+	s.listenMu.Unlock()
+
+	for _, unsub := range m {
+		if unsub != nil {
+			unsub()
+		}
+	}
+}
+func (s *WSServer) handleJobUnlisten(ctx context.Context, conn *websocket.Conn, msg models.WSMessage) error {
+	var jobID string
+	if err := json.Unmarshal(msg.Data, &jobID); err != nil {
+		return err
+	}
+
+	s.removeListener(conn, jobID)
+
+	data, _ := json.Marshal(true)
+	resp := models.WSMessage{Type: "job.unlisten", ID: jobID, Data: data}
+	b, _ := resp.ToBytes()
+	return conn.Write(ctx, websocket.MessageText, b)
+}
+
+func (s *WSServer) handleJobListen(ctx context.Context, conn *websocket.Conn, msg models.WSMessage) error {
+	var jobID string
+	if err := json.Unmarshal(msg.Data, &jobID); err != nil {
+		return err
+	}
+
+	// Exists?
+	if !s.sched.JobExists(jobID) {
+		data, _ := json.Marshal(false)
+
+		resp := models.WSMessage{
+			Type:  "job.listen",
+			ID:    jobID,
+			Data:  data,
+			Error: "job not found",
+		}
+		b, err := resp.ToBytes()
+		if err != nil {
+			s.logger.Error(err)
+			return err
+		}
+		return conn.Write(ctx, websocket.MessageText, b)
+	}
+
+	// Already listening? Return ack(true) and do nothing.
+	if s.isListening(conn, jobID) {
+		ackData, _ := json.Marshal(true)
+		ack := models.WSMessage{Type: "job.listen", ID: jobID, Data: ackData}
+		if b, err := ack.ToBytes(); err == nil {
+			_ = conn.Write(ctx, websocket.MessageText, b)
+		}
+		return nil
+	}
+
+	// Subscribe to the job's event stream
+	evCh, unsub := s.runner.Listen(jobID, 1024)
+
+	// Register listener before starting goroutine (so concurrent unlisten can find it)
+	s.addListener(conn, jobID, unsub)
+
+	// Send ACK
+	ackData, _ := json.Marshal(true)
+	ack := models.WSMessage{Type: "job.listen", ID: jobID, Data: ackData}
+	if b, err := ack.ToBytes(); err == nil {
+		_ = conn.Write(ctx, websocket.MessageText, b)
+	} else {
+		s.logger.Error(err)
+	}
+
+	// Stream events
+	go func() {
+		// Ensure registry cleanup if goroutine exits on its own
+		defer s.removeListener(conn, jobID)
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case e, ok := <-evCh:
+				if !ok {
+					return
+				}
+
+				evBytes, err := json.Marshal(e)
+				if err != nil {
+					s.logger.Error(err)
+					continue
+				}
+
+				out := models.WSMessage{
+					Type: "job.event",
+					ID:   jobID,
+					Data: evBytes,
+				}
+
+				b, err := out.ToBytes()
+				if err != nil {
+					s.logger.Error(err)
+					continue
+				}
+
+				if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+					// likely disconnected
+					return
+				}
+			}
+		}
+	}()
 
 	return nil
 }

@@ -162,7 +162,7 @@ func (inst *Evacron) loadState() error {
 		return err
 	}
 
-	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService)
+	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService, inst.runner)
 	return inst.loadJobs()
 }
 

@@ -21,7 +21,7 @@ func (l *PrintingListener) Listen(ctx context.Context, bus *events.Bus) {
 	if l.Out == nil {
 		return
 	}
-	ch, unsub := bus.Subscribe(256)
+	ch, unsub := bus.SubscribeAll(256)
 	defer unsub()
 
 	for {

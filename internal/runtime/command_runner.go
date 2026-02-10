@@ -27,6 +27,10 @@ func NewCommandRunner(bus *events.Bus) *CommandRunner {
 	return &CommandRunner{Bus: bus}
 }
 
+func (r *CommandRunner) Listen(jobID string, b int) (<-chan events.ScriptEvent, func()) {
+	return r.Bus.Subscribe(jobID, b)
+}
+
 func (r *CommandRunner) Setup(path string, evaArgs []string, logger *services.JobRingLogger) {
 	r.evaArgs = evaArgs
 	r.evaPath = path
