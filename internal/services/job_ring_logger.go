@@ -174,11 +174,11 @@ func (r *JobRingLogger) RegisterJob(jobID string) error {
 
 // AddLog writes an access/info log line for a registered jobID.
 func (r *JobRingLogger) AddLog(jobID string, msg string) error {
-	lg, ok := r.getLoggers(jobID)
+	_, ok := r.getLoggers(jobID)
 	if !ok {
 		return fmt.Errorf("jobID %q not registered", jobID)
 	}
-	lg.access.Println(formatLogLine(msg))
+	//lg.access.Println(formatLogLine(msg))
 	return nil
 }
 

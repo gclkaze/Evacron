@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +17,20 @@ import (
 	"github.com/gclkaze/evacron/pkg/utils"
 	"github.com/magiconair/properties"
 )
+
+const (
+	streamPortStart = 9100
+	streamPortEnd   = 9200
+	streamTimeout   = 30 * time.Second
+
+	triggerProtocolAcknowledgement = "ACK"
+	triggerProtocolTest            = "TEST"
+	triggerProtocolStreamEnd       = "STREAM-END"
+)
+
+type triggerSession struct {
+	trigger models.TriggerOperationMsg
+}
 
 type WSServer struct {
 	httpServer *http.Server
@@ -28,10 +43,20 @@ type WSServer struct {
 
 	listenMu  sync.Mutex
 	listeners map[*websocket.Conn]map[string]func()
+
+	streamMu       sync.Mutex
+	streamSessions map[int]*triggerSession
 }
 
 func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService, runner models.EventListener) *WSServer {
-	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose), sched: sched, runner: runner, listeners: make(map[*websocket.Conn]map[string]func())}
+	return &WSServer{
+		props:          props,
+		logger:         output.NewConsolePrinter(verbose),
+		sched:          sched,
+		runner:         runner,
+		listeners:      make(map[*websocket.Conn]map[string]func()),
+		streamSessions: make(map[int]*triggerSession),
+	}
 }
 
 func (s *WSServer) Start(ctx context.Context) error {
@@ -207,13 +232,29 @@ func (s *WSServer) handleMessage(ctx context.Context, conn *websocket.Conn, msg 
 		}
 		return conn.Write(ctx, websocket.MessageText, []byte(conv))
 	case "job.trigger":
-		var theMessage models.TriggerOperationMsg
-		if err := json.Unmarshal(msg.Data, &theMessage); err != nil {
+		var triggerMsg models.TriggerOperationMsg
+		if err := json.Unmarshal(msg.Data, &triggerMsg); err != nil {
 			return err
 		}
 
-		fmt.Print(theMessage)
-		return conn.Write(ctx, websocket.MessageText, []byte("asd"))
+		port, err := s.allocateStreamPort(triggerMsg)
+		if err != nil {
+			resp := models.WSMessage{Type: "error", Error: "no available stream ports"}
+			b, _ := resp.ToBytes()
+			return conn.Write(ctx, websocket.MessageText, b)
+		}
+
+		// Notify client of the allocated port
+		portData, _ := json.Marshal(map[string]int{"port": port})
+		out := models.WSMessage{Type: "job.trigger", ID: triggerMsg.ID, Data: portData}
+		b, _ := out.ToBytes()
+		if err := conn.Write(ctx, websocket.MessageText, b); err != nil {
+			s.releaseStreamPort(port)
+			return err
+		}
+
+		go s.handleTriggerStream(triggerMsg, port)
+		return nil
 	case "job.unlisten":
 		return s.handleJobUnlisten(ctx, conn, msg)
 	case "job.listen":
@@ -429,5 +470,94 @@ func (s *WSServer) handleJobListen(ctx context.Context, conn *websocket.Conn, ms
 		}
 	}()
 
+	return nil
+}
+
+func (s *WSServer) allocateStreamPort(trigger models.TriggerOperationMsg) (int, error) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+
+	for port := streamPortStart; port <= streamPortEnd; port++ {
+		if _, inUse := s.streamSessions[port]; !inUse {
+			s.streamSessions[port] = &triggerSession{trigger: trigger}
+			return port, nil
+		}
+	}
+	return 0, errors.New("no available stream ports")
+}
+
+func (s *WSServer) releaseStreamPort(port int) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	delete(s.streamSessions, port)
+}
+
+func (s *WSServer) handleTriggerStream(trigger models.TriggerOperationMsg, port int) {
+	defer s.releaseStreamPort(port)
+	ctx, cancel := context.WithTimeout(context.Background(), streamTimeout)
+	defer cancel()
+
+	srv, connCh := s.startStreamServer(port)
+	defer srv.Shutdown(context.Background()) //nolint
+
+	var wsConn *websocket.Conn
+	select {
+	case wsConn = <-connCh:
+	case <-ctx.Done():
+		log.Printf("trigger stream: timeout waiting for client on port %d", port)
+		return
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+	if err := s.runTriggerProtocol(ctx, wsConn, trigger); err != nil {
+		log.Printf("trigger stream: protocol error on port %d: %v", port, err)
+	}
+}
+
+func (s *WSServer) startStreamServer(port int) (*http.Server, chan *websocket.Conn) {
+	connCh := make(chan *websocket.Conn, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			log.Printf("trigger stream: ws accept error on port %d: %v", port, err)
+			return
+		}
+		connCh <- wsConn
+	})
+	srv := &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: mux}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("trigger stream: server error on port %d: %v", port, err)
+		}
+	}()
+	return srv, connCh
+}
+
+func (s *WSServer) runTriggerProtocol(ctx context.Context, conn *websocket.Conn, trigger models.TriggerOperationMsg) error {
+	if err := s.expectMessage(ctx, conn, triggerProtocolAcknowledgement); err != nil {
+		return err
+	}
+	if err := conn.Write(ctx, websocket.MessageText, []byte(triggerProtocolTest)); err != nil {
+		return err
+	}
+	if err := conn.Write(ctx, websocket.MessageText, []byte(triggerProtocolStreamEnd)); err != nil {
+		return err
+	}
+	if err := s.expectMessage(ctx, conn, triggerProtocolAcknowledgement); err != nil {
+		return err
+	}
+	log.Printf("trigger stream: completed for trigger %s", trigger.ID)
+	return nil
+}
+
+func (s *WSServer) expectMessage(ctx context.Context, conn *websocket.Conn, expected string) error {
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("read error: %w", err)
+	}
+	if strings.TrimSpace(string(data)) != expected {
+		return fmt.Errorf("expected %q, got %q", expected, string(data))
+	}
 	return nil
 }
