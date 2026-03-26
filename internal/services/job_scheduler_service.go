@@ -183,6 +183,15 @@ func (s *JobSchedulerService) JobExists(jobID string) bool {
 	return ok
 }
 
+func (s *JobSchedulerService) JobsExist(jobIDs []string) map[string]bool {
+	exist := make(map[string]bool)
+	for i := range jobIDs {
+		res := s.JobExists(jobIDs[i])
+		exist[jobIDs[i]] = res
+	}
+	return exist
+}
+
 // RemoveJob unschedules a job by ID. It is safe to call even if missing.
 func (s *JobSchedulerService) RemoveJob(jobID string) error {
 	if jobID == "" {

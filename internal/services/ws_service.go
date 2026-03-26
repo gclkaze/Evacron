@@ -206,10 +206,20 @@ func (s *WSServer) handleMessage(ctx context.Context, conn *websocket.Conn, msg 
 			s.logger.Error(err)
 		}
 		return conn.Write(ctx, websocket.MessageText, []byte(conv))
+	case "job.trigger":
+		var theMessage models.TriggerOperationMsg
+		if err := json.Unmarshal(msg.Data, &theMessage); err != nil {
+			return err
+		}
+
+		fmt.Print(theMessage)
+		return conn.Write(ctx, websocket.MessageText, []byte("asd"))
 	case "job.unlisten":
 		return s.handleJobUnlisten(ctx, conn, msg)
 	case "job.listen":
 		return s.handleJobListen(ctx, conn, msg)
+	case "job.exist":
+		return s.handleJobsExist(ctx, conn, msg)
 	case "subscribe":
 		var req struct {
 			JobID string `json:"job_id"`
@@ -229,6 +239,29 @@ func (s *WSServer) handleMessage(ctx context.Context, conn *websocket.Conn, msg 
 		return conn.Write(ctx, websocket.MessageText,
 			[]byte(`{"type":"error","message":"unknown message type"}`))
 	}
+}
+
+func (s *WSServer) handleJobsExist(ctx context.Context, conn *websocket.Conn, msg models.WSMessage) error {
+	var jobIDs []string
+	if err := json.Unmarshal(msg.Data, &jobIDs); err != nil {
+		return err
+	}
+
+	var theMessage models.WSMessage
+	exists := s.sched.JobsExist(jobIDs)
+	b, err := json.Marshal(exists)
+	theMessage.Type = "job.exist"
+	theMessage.Data = b
+	theMessage.ID = "0"
+	if err != nil {
+		theMessage.Error = err.Error()
+	}
+
+	conv, err := theMessage.ToBytes()
+	if err != nil {
+		s.logger.Error(err)
+	}
+	return conn.Write(ctx, websocket.MessageText, []byte(conv))
 }
 
 func (s *WSServer) addListener(conn *websocket.Conn, jobID string, unsub func()) {
