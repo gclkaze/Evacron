@@ -53,6 +53,7 @@ func (r *CommandRunner) Run(ctx context.Context, job models.Job) error {
 	// On Windows, scripts often need to run via cmd.exe /C or powershell.
 	// If job.ScriptPath points to an .exe, exec.Command works directly.
 	// If it points to .bat/.cmd, use cmd.exe.
+
 	cmd := r.buildCommand(job)
 
 	stdout, err := cmd.StdoutPipe()
@@ -127,35 +128,6 @@ func (r *CommandRunner) Run(ctx context.Context, job models.Job) error {
 
 	return nil
 }
-
-/*func streamLines(ctx context.Context, bus *events.Bus, jobID string, typ events.EventType, rc interface{ Read([]byte) (int, error) }) {
-	sc := bufio.NewScanner(rc)
-	// Increase token limit (default 64K) to avoid truncation for long lines.
-	buf := make([]byte, 0, 64*1024)
-	sc.Buffer(buf, 1024*1024)
-
-	for sc.Scan() {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		bus.Publish(events.ScriptEvent{
-			JobID: jobID,
-			Type:  typ,
-			Time:  time.Now().UTC(),
-			Text:  sc.Text(),
-		})
-	}
-	if err := sc.Err(); err != nil {
-		bus.Publish(events.ScriptEvent{
-			JobID: jobID,
-			Type:  events.EventError,
-			Time:  time.Now().UTC(),
-			Text:  fmt.Sprintf("%s scanner error: %v", typ, err),
-		})
-	}
-}*/
 
 func streamLinesOld(ctx context.Context, bus *events.Bus, jobID string, typ events.EventType, r io.Reader) {
 	sc := bufio.NewScanner(r)
@@ -279,6 +251,14 @@ func splitLinesTrimCR(data []byte, atEOF bool) (advance int, token []byte, err e
 	}
 	tok = bytes.TrimSuffix(tok, []byte{'\r'})
 	return adv, tok, nil
+}
+
+func (r *CommandRunner) Build(filePath string) *exec.Cmd {
+	job := models.Job{
+		ScriptPath: filePath,
+		Args:       r.evaArgs,
+	}
+	return r.buildCommand(job)
 }
 
 func (r *CommandRunner) buildCommand(job models.Job) *exec.Cmd {

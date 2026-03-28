@@ -9,10 +9,11 @@ const (
 )
 
 type TriggerOperationMsg struct {
-	ID     string                 `json:"id"`
-	Type   string                 `json:"type"`
-	JobID  string                 `json:"jobId"`
-	RuleID string                 `json:"ruleId"`
-	Files  []string               `json:"files"`
-	Status TriggerOperationStatus `json:"status"`
+	ID        string                 `json:"id"`
+	Type      string                 `json:"type"`
+	JobID     string                 `json:"jobId"`
+	RuleID    string                 `json:"ruleId"`
+	Files     []string               `json:"files"`
+	Status    TriggerOperationStatus `json:"status"`
+	DiagramID TriggerOperationStatus `json:"diagramID"`
 }

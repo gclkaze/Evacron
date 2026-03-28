@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/gclkaze/evacron/internal/executor"
 	"github.com/gclkaze/evacron/internal/output"
 	"github.com/gclkaze/evacron/pkg/models"
 	"github.com/gclkaze/evacron/pkg/utils"
@@ -46,9 +47,14 @@ type WSServer struct {
 
 	streamMu       sync.Mutex
 	streamSessions map[int]*triggerSession
+
+	registry     *executor.ExecutorRegistry
+	onceExecutor executor.OnceExecutor
+
+	cmdBuilder executor.CommandBuilder
 }
 
-func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService, runner models.EventListener) *WSServer {
+func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService, runner models.EventListener, cmdBuilder executor.CommandBuilder) *WSServer {
 	return &WSServer{
 		props:          props,
 		logger:         output.NewConsolePrinter(verbose),
@@ -56,6 +62,8 @@ func NewWSServer(props *properties.Properties, verbose bool, sched *JobScheduler
 		runner:         runner,
 		listeners:      make(map[*websocket.Conn]map[string]func()),
 		streamSessions: make(map[int]*triggerSession),
+		registry:       executor.NewExecutorRegistry(),
+		cmdBuilder:     cmdBuilder,
 	}
 }
 
@@ -534,7 +542,7 @@ func (s *WSServer) startStreamServer(port int) (*http.Server, chan *websocket.Co
 	return srv, connCh
 }
 
-func (s *WSServer) runTriggerProtocol(ctx context.Context, conn *websocket.Conn, trigger models.TriggerOperationMsg) error {
+/*func (s *WSServer) runTriggerProtocol(ctx context.Context, conn *websocket.Conn, trigger models.TriggerOperationMsg) error {
 	if err := s.expectMessage(ctx, conn, triggerProtocolAcknowledgement); err != nil {
 		return err
 	}
@@ -549,6 +557,29 @@ func (s *WSServer) runTriggerProtocol(ctx context.Context, conn *websocket.Conn,
 	}
 	log.Printf("trigger stream: completed for trigger %s", trigger.ID)
 	return nil
+}*/
+
+func (s *WSServer) runTriggerProtocol(ctx context.Context, conn *websocket.Conn, trigger models.TriggerOperationMsg) error {
+	if err := s.expectMessage(ctx, conn, triggerProtocolAcknowledgement); err != nil {
+		return err
+	}
+
+	ex := executor.NewOnceExecutor(trigger, s.cmdBuilder)
+	s.registry.Register(trigger.JobID, ex)
+	defer s.registry.Remove(trigger.JobID)
+
+	go ex.Run(ctx)
+
+	streamer := newTriggerStreamer(conn, ex)
+	if err := streamer.stream(ctx); err != nil {
+		return err
+	}
+
+	if err := conn.Write(ctx, websocket.MessageText, []byte(triggerProtocolStreamEnd)); err != nil {
+		return err
+	}
+
+	return s.expectMessage(ctx, conn, triggerProtocolAcknowledgement)
 }
 
 func (s *WSServer) expectMessage(ctx context.Context, conn *websocket.Conn, expected string) error {
