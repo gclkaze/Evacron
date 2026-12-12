@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gclkaze/evacron/internal/output"
+	"github.com/gclkaze/evacron/pkg/models"
 	"github.com/magiconair/properties"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -118,6 +119,9 @@ func (r *JobRingLogger) RegisterJob(jobID string) error {
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
 		return fmt.Errorf("jobID is empty")
+	}
+	if err := models.ValidateJobID(jobID); err != nil {
+		return fmt.Errorf("invalid jobID %q: %w", jobID, err)
 	}
 
 	// Fast path: already exists
