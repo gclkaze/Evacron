@@ -142,6 +142,9 @@ func (s *JobSchedulerService) AddJob(job models.Job) error {
 	if job.ID == "" {
 		return fmt.Errorf("job.id is required")
 	}
+	if err := models.ValidateJobID(job.ID); err != nil {
+		return fmt.Errorf("invalid job.id %q: %w", job.ID, err)
+	}
 	if job.Schedule == "" {
 		return fmt.Errorf("job.schedule is required (jobID=%s)", job.ID)
 	}

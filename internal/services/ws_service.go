@@ -2,11 +2,15 @@ package services
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,95 +30,118 @@ type WSServer struct {
 	ctx    context.Context
 	runner models.EventListener
 
+	// token is the local connect token (never logged). Empty = refuse all.
+	token string
+
 	listenMu  sync.Mutex
 	listeners map[*websocket.Conn]map[string]func()
 }
 
-func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService, runner models.EventListener) *WSServer {
-	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose), sched: sched, runner: runner, listeners: make(map[*websocket.Conn]map[string]func())}
+func NewWSServer(props *properties.Properties, verbose bool, sched *JobSchedulerService, runner models.EventListener, token string) *WSServer {
+	return &WSServer{props: props, logger: output.NewConsolePrinter(verbose), sched: sched, runner: runner, token: token, listeners: make(map[*websocket.Conn]map[string]func())}
 }
 
-func (s *WSServer) Start(ctx context.Context) error {
+func (s *WSServer) prepare(ctx context.Context) (net.Listener, error) {
+	if s.token == "" {
+		return nil, errors.New("websocket token is empty; refusing to start without authentication")
+	}
 	addr, err := s.getWSServerAddr()
 	if err != nil {
-		return err
+		return nil, err
 	}
-
 	s.ctx = ctx
 
 	mux := http.NewServeMux()
-
-	// Register the handler
 	mux.HandleFunc("/ws", s.handleWS)
+	s.httpServer = &http.Server{Addr: addr, Handler: mux}
 
-	s.httpServer = &http.Server{
-		Addr:    addr,
-		Handler: mux,
+	ln, err := net.Listen("tcp4", addr)
+	if err != nil {
+		return nil, err
 	}
-
 	s.logger.Info("Starting Web Socket Server...listening at " + addr)
+	return ln, nil
+}
 
-	// Start listening (non-blocking)
+func (s *WSServer) Start(ctx context.Context) error {
+	ln, err := s.prepare(ctx)
+	if err != nil {
+		return err
+	}
+	// Serve in the background; a failure is reported, never log.Fatal.
 	go func() {
-		if err := s.httpServer.ListenAndServe(); err != nil &&
-			err != http.ErrServerClosed {
-			log.Fatalf("http server error: %v", err)
+		if err := s.httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.logger.Error(fmt.Errorf("http server error: %w", err))
 		}
 	}()
-
 	return nil
 }
 
 func (s *WSServer) StartBlocking(ctx context.Context) error {
-	addr, err := s.getWSServerAddr()
+	ln, err := s.prepare(ctx)
 	if err != nil {
 		return err
 	}
-
-	s.ctx = ctx
-
-	mux := http.NewServeMux()
-
-	// Register the handler
-	mux.HandleFunc("/ws", s.handleWS)
-
-	s.httpServer = &http.Server{
-		Addr:    addr,
-		Handler: mux,
-	}
-
-	s.logger.Info("Starting Web Socket Server...listening at " + addr)
-
-	return s.httpServer.ListenAndServe()
+	return s.httpServer.Serve(ln)
 }
 
-func (s WSServer) getWSServerAddr() (string, error) {
+// getWSServerAddr returns the bind address. Only loopback is allowed: the
+// host must be 127.0.0.1 or "localhost" (bound as 127.0.0.1); empty means
+// 127.0.0.1. Anything else is refused.
+func (s *WSServer) getWSServerAddr() (string, error) {
 	if s.props == nil {
 		return "", errors.New("websocket server properties are empty")
 	}
-
-	host := s.props.GetString("ws_server_host", "")
-	if host == "" {
-		return "", errors.New("web socket server host value is empty or missing")
+	host := strings.TrimSpace(s.props.GetString("ws_server_host", ""))
+	switch strings.ToLower(host) {
+	case "", "localhost", "127.0.0.1":
+		host = "127.0.0.1"
+	default:
+		return "", fmt.Errorf("ws_server_host %q refused: the WebSocket server binds 127.0.0.1 only", host)
 	}
 	port := s.props.GetInt("ws_server_port", 0)
-	if port == 0 {
-		return "", errors.New("ws_server_port value is empty or missing")
+	if port <= 0 || port > 65535 {
+		return "", errors.New("ws_server_port value is empty, missing or out of range")
 	}
-	return fmt.Sprintf("%s:%d", host, port), nil
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
+}
+
+func isLoopbackHost(hostport string) bool {
+	h, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		h = hostport
+	}
+	return strings.EqualFold(h, "localhost") || h == "127.0.0.1"
+}
+
+// authorize checks a connect request before the upgrade. Rules:
+//  1. Host must be loopback (blocks DNS rebinding).
+//  2. ANY Origin header refuses the connection (browsers always send one;
+//     native clients such as evamon send none).
+//  3. "Authorization: Bearer <token>" must match the local token.
+//
+// It returns the HTTP status to answer with (0 = accepted).
+func (s *WSServer) authorize(r *http.Request) (int, string) {
+	if !isLoopbackHost(r.Host) {
+		return http.StatusForbidden, "bad host"
+	}
+	if _, has := r.Header["Origin"]; has {
+		return http.StatusForbidden, "origin not allowed"
+	}
+	got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if s.token == "" || got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+		return http.StatusUnauthorized, "unauthorized"
+	}
+	return 0, ""
 }
 
 func (s *WSServer) handleWS(w http.ResponseWriter, r *http.Request) {
-	// Optional: auth check BEFORE accepting websocket
-	/*	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if token == "" || !s.isValidToken(token) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-	*/
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // ok for localhost; remove for remote
-	})
+	if code, why := s.authorize(r); code != 0 {
+		log.Printf("ws connection refused: %s", why) // never the header values
+		http.Error(w, why, code)
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil) // default Origin verification stays on
 	if err != nil {
 		log.Printf("ws accept error: %v", err)
 		return

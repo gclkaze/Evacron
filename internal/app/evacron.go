@@ -162,7 +162,17 @@ func (inst *Evacron) loadState() error {
 		return err
 	}
 
-	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService, inst.runner)
+	tokenPath, err := fs.DefaultTokenPath(inst.appName)
+	if err != nil {
+		return err
+	}
+	token, err := fs.LoadOrCreateToken(tokenPath)
+	if err != nil {
+		return err
+	}
+	inst.logger.Info("WebSocket token file:" + tokenPath)
+
+	inst.wsServer = services.NewWSServer(inst.properties, inst.verboseOutput, inst.schedService, inst.runner, token)
 	return inst.loadJobs()
 }
 
@@ -238,10 +248,11 @@ func (inst *Evacron) setupFolders() error {
 }
 
 func (inst *Evacron) readProperties() error {
-	inst.properties = properties.MustLoadFile(inst.propsPath, properties.UTF8)
-	if inst.properties == nil {
-		return fmt.Errorf("couldn't read application properties file %s", inst.propsPath)
+	props, err := properties.LoadFile(inst.propsPath, properties.UTF8)
+	if err != nil {
+		return fmt.Errorf("couldn't read application properties file %s: %w", inst.propsPath, err)
 	}
+	inst.properties = props
 	return nil
 }
 

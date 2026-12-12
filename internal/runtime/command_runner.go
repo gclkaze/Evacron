@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"sync"
@@ -46,6 +47,10 @@ func (r *CommandRunner) Run(ctx context.Context, job models.Job) error {
 	}
 	if job.ScriptPath == "" {
 		return fmt.Errorf("job.ScriptPath is required")
+	}
+
+	if err := models.ValidateJobID(job.ID); err != nil {
+		return fmt.Errorf("invalid job.ID %q: %w", job.ID, err)
 	}
 
 	r.logger.RegisterJob(job.ID)
@@ -281,7 +286,15 @@ func splitLinesTrimCR(data []byte, atEOF bool) (advance int, token []byte, err e
 	return adv, tok, nil
 }
 
+// buildCommand builds the child process with a minimal environment (see
+// ChildEnvAllowlist): the parent's secrets are not inherited.
 func (r *CommandRunner) buildCommand(job models.Job) *exec.Cmd {
+	cmd := r.buildCommandRaw(job)
+	cmd.Env = childEnv(os.Environ())
+	return cmd
+}
+
+func (r *CommandRunner) buildCommandRaw(job models.Job) *exec.Cmd {
 	// If you *know* ScriptPath is always an exe, you can just do:
 	// return exec.CommandContext(ctx, job.ScriptPath, job.Args...)
 	//
